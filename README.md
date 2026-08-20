@@ -70,6 +70,8 @@ curl -s -X POST localhost:8000/agents/analytics/analyze -H 'content-type: applic
 Transforms narrow the working set for subsequent steps; the last terminal step's
 output becomes the run `result`. Every step is recorded in the run `trace`.
 
+More worked queries and use cases: [EXAMPLES.md](EXAMPLES.md).
+
 ## Project layout
 
 - `src/app/main.py` — FastAPI app and endpoints

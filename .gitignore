@@ -31,3 +31,6 @@ Thumbs.db
 build/
 dist/
 *.egg-info/
+
+# Local Copilot opt-in (do not publish)
+copilot-setup-steps.yml
