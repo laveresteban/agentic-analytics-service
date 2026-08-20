@@ -1,4 +1,3 @@
-version: '3.8'
 services:
   web:
     build: .
@@ -7,4 +6,11 @@ services:
     volumes:
       - ./src:/app/src
     environment:
-      - PYTHONPATH=/app/src
+      - PYTHONPATH=/app
+    command: uvicorn src.app.main:app --host 0.0.0.0 --port 8000 --reload
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health').status==200 else 1)"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

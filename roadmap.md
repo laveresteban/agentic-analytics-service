@@ -1,17 +1,23 @@
-Roadmap — initial priorities
+# Roadmap
 
-1. Agent basics
-   - Implement plan -> act -> observe loop
-   - Add simple tool interface (HTTP, DB, file)
-2. Persistence
-   - Add Postgres schema for tasks/results
-   - Add Redis (or Celery) for task queueing
-3. Testing and CI
-   - pytest + coverage
-   - GitHub Actions: lint, tests, build container
-4. API & UX
-   - Endpoints for submitting jobs, monitoring runs, and retrieving analytics results
-5. Examples
-   - Build example analytics workflows: ETL + aggregate + dashboard-ready output
+## Done
+- [x] FastAPI service scaffold + health probe
+- [x] Pure-Python analytics engine (schema, describe, filter, aggregate, top_n, correlation)
+- [x] In-memory dataset store with schema inference
+- [x] Tool-using analytics agent with a plan → act → observe loop
+- [x] Dataset + analyze REST API
+- [x] Test suite (engine, store, agent, API)
+- [x] Docker HEALTHCHECK + GitHub Actions CI (matrix tests + container smoke test)
 
-If you'd like, pick one roadmap item and the next message will implement it as the next change.
+## Next
+1. **Persistence** — back the dataset store with SQLite/Postgres; add migrations.
+2. **Ingestion** — CSV/Parquet upload endpoints and typed parsing.
+3. **LLM planner** — translate a natural-language goal into a tool plan the
+   existing executor already understands (keep the deterministic path as a
+   fallback and for tests).
+4. **More engine ops** — joins, time-series resampling, pivot, histograms.
+5. **Async/long-running runs** — job queue (Celery/Temporal) + run status API.
+6. **Observability** — structured logging, request tracing, `/metrics`.
+7. **Auth & rate limiting** for multi-tenant use.
+
+Pick any item and open a PR.

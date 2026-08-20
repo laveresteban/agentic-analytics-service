@@ -1,39 +1,97 @@
 # agentic-analytics-service
 
-A starter open-source project to explore and implement AI agentic and AI-assisted systems for data and analytics. This scaffold gives a minimal FastAPI-based service, a simple agent stub, and Dockerfiles so you can iterate locally and move toward a deployable service.
+A small, dependency-light FastAPI service for **agentic analytics**: ingest
+datasets, run a pure-Python analytics engine over them, and let a **tool-using
+agent** execute multi-step analysis plans.
 
-Goals
-- Provide a minimal, extendable codebase for agentic workflows (agents that can plan and act) and AI-assisted endpoints (assistants that augment human workflows).
-- Be production-capable: Docker, clear README, tests and CI next steps.
-- Focus on data & analytics features (ingestion, transformation, analytics endpoints, and agent orchestration).
+The analytics engine uses only the Python standard library (`statistics`), so
+the service runs anywhere and CI stays fast. The internals are structured so you
+can later swap the engine for pandas/polars or plug an LLM planner in front of
+the agent — without changing the HTTP layer.
 
-Tech stack (starter)
-- Python 3.11+, FastAPI for HTTP API
-- Uvicorn for ASGI server
-- Agents implemented as Python classes (can be extended to use Celery/RQ/Temporal)
-- Postgres + Redis (future), containerized with Docker Compose
+## Features
 
-Quickstart (local)
-1. cd C:/Users/Esteban/OneDrive/Documents/Projects/agentic-analytics-service
-2. python -m venv .venv
-3. .\.venv\Scripts\activate
-4. pip install -r requirements.txt
-5. uvicorn app.main:app --reload --port 8000
+- **Dataset API** — create, list, inspect, and delete named datasets held in an
+  in-memory store, with automatic schema inference.
+- **Analytics engine** — `schema`, `describe`, `filter`, `aggregate`, `top_n`,
+  and `correlation`, all pure Python.
+- **Analytics agent** — runs an ordered *plan* of tool calls with a
+  plan → act → observe → persist loop, threading a working set of rows through
+  transforms (`filter`, `top_n`) into terminal analytics.
+- **Ops-ready** — Dockerfile with `HEALTHCHECK`, docker-compose, and a GitHub
+  Actions pipeline (tests on Python 3.10–3.12 + container health smoke test).
 
-Project layout
-- src/app/main.py - FastAPI app and basic endpoints
-- src/agents/example_agent.py - minimal agent class to extend
-- Dockerfile, docker-compose.yml - containerized run
-- roadmap.md - planned next steps and learning path
+## Quickstart (local)
 
-Next steps (recommended learning path)
-1. Implement a simple agent loop: plan -> act -> observe -> persist results.
-2. Add tests and CI (pytest + GitHub Actions).
-3. Add orchestrator (Celery/Temporal) for longer-running agent tasks.
-4. Add data ingestion and analytics endpoints; integrate a database.
+```bash
+python -m venv .venv
+.\.venv\Scripts\activate           # Windows;  source .venv/bin/activate on Unix
+pip install -r requirements-dev.txt
+uvicorn src.app.main:app --reload --port 8000
+```
 
-Files created in this scaffold:
-- [README.md](C:/Users/Esteban/OneDrive/Documents/Projects/agentic-analytics-service/README.md)
-- [src/] (C:/Users/Esteban/OneDrive/Documents/Projects/agentic-analytics-service/src)
+Open http://localhost:8000/docs for the interactive API.
 
-Enjoy — ask for any next feature to add (example: agent planner, orchestration, or database integration).
+## Example: ingest and analyze
+
+```bash
+# 1. Create a dataset
+curl -s -X POST localhost:8000/datasets -H 'content-type: application/json' -d '{
+  "name": "sales",
+  "rows": [
+    {"region": "north", "product": "widget", "revenue": 100},
+    {"region": "south", "product": "gadget", "revenue": 300},
+    {"region": "south", "product": "widget", "revenue": 120}
+  ]
+}'
+# -> {"id": "<dataset_id>", "rows": 3, "schema": {...}}
+
+# 2. Ask the agent to filter to "south" then sum revenue per product
+curl -s -X POST localhost:8000/agents/analytics/analyze -H 'content-type: application/json' -d '{
+  "dataset_id": "<dataset_id>",
+  "plan": [
+    {"tool": "filter", "params": {"column": "region", "op": "eq", "value": "south"}},
+    {"tool": "aggregate", "params": {"group_by": "product", "metric": "revenue", "agg": "sum"}}
+  ]
+}'
+```
+
+## Plan step reference
+
+| tool | kind | params |
+|------|------|--------|
+| `filter` | transform | `column`, `op` (`eq`,`ne`,`gt`,`gte`,`lt`,`lte`,`contains`), `value` |
+| `top_n` | transform | `column`, `n`, `ascending` |
+| `schema` | terminal | — |
+| `describe` | terminal | `columns` (optional) |
+| `aggregate` | terminal | `group_by`, `metric`, `agg` (`count`,`sum`,`mean`,`median`,`min`,`max`) |
+| `correlation` | terminal | `col_a`, `col_b` |
+
+Transforms narrow the working set for subsequent steps; the last terminal step's
+output becomes the run `result`. Every step is recorded in the run `trace`.
+
+## Project layout
+
+- `src/app/main.py` — FastAPI app and endpoints
+- `src/analytics/engine.py` — pure-Python analytics operations
+- `src/analytics/store.py` — in-memory dataset store
+- `src/agents/analytics_agent.py` — tool-using agent + plan executor
+- `src/agents/base.py` — tool registry
+- `tests/` — engine, store, agent, and API tests
+
+## Run with Docker
+
+```bash
+docker compose up --build       # http://localhost:8000
+```
+
+## Tests
+
+```bash
+pytest -q
+```
+
+## Roadmap
+
+See [roadmap.md](roadmap.md). Contributions welcome — see
+[CONTRIBUTING.md](CONTRIBUTING.md).
