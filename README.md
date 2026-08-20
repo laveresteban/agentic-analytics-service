@@ -15,6 +15,10 @@ the agent — without changing the HTTP layer.
   in-memory store, with automatic schema inference.
 - **Analytics engine** — `schema`, `describe`, `filter`, `aggregate`, `top_n`,
   and `correlation`, all pure Python.
+- **Plain-language queries** — ask *"filter to south then sum revenue per
+  product"* and a local, deterministic translator (no API key) turns it into a
+  plan, resolving bare terms like "south" against the dataset's own values. An
+  LLM translator can drop in behind the same interface.
 - **Analytics agent** — runs an ordered *plan* of tool calls with a
   plan → act → observe → persist loop, threading a working set of rows through
   transforms (`filter`, `top_n`) into terminal analytics.
@@ -32,7 +36,21 @@ uvicorn src.app.main:app --reload --port 8000
 
 Open http://localhost:8000/docs for the interactive API.
 
-## Example: ingest and analyze
+## Example: ask a plain-language question
+
+```bash
+# After creating a dataset (see below), just ask:
+curl -s -X POST localhost:8000/agents/analytics/ask -H 'content-type: application/json' -d '{
+  "dataset_id": "<dataset_id>",
+  "query": "filter to south then sum revenue per product"
+}'
+# -> echoes the translated "plan" plus the "result"
+```
+
+See [EXAMPLES.md](EXAMPLES.md) for the full list of phrasings the translator
+understands (`top 3 by revenue`, `average revenue by region`, `where revenue > 100`, …).
+
+## Example: ingest and analyze with an explicit plan
 
 ```bash
 # 1. Create a dataset

@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from src.agents.analytics_agent import AnalyticsAgent
 from src.agents.example_agent import ExampleAgent
+from src.agents.translator import TranslationError, translate
 from src.analytics.engine import AnalyticsError
 from src.analytics.store import DatasetNotFound, store
 
@@ -47,6 +48,12 @@ class RunRequest(BaseModel):
 class AnalyzeRequest(BaseModel):
     dataset_id: str
     plan: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AskRequest(BaseModel):
+    dataset_id: str
+    query: str = Field(..., min_length=1, description="A human-friendly analytics request.")
+    run: bool = Field(True, description="If false, only return the translated plan (a dry run).")
 
 
 # --------------------------------------------------------------------------- #
@@ -120,3 +127,34 @@ async def analyze(req: AnalyzeRequest) -> dict[str, Any]:
     except AnalyticsError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"agent": "analytics", "dataset_id": req.dataset_id, **result}
+
+
+@app.post("/agents/analytics/ask")
+async def ask(req: AskRequest) -> dict[str, Any]:
+    """Translate a human-friendly query into a plan, then (optionally) run it.
+
+    Example query: ``"filter to south then sum revenue per product"``.
+    """
+    try:
+        record = store.get(req.dataset_id)
+    except DatasetNotFound:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    try:
+        plan = translate(req.query, record.rows)
+    except TranslationError as exc:
+        raise HTTPException(status_code=422, detail=f"Could not translate query: {exc}")
+
+    response: dict[str, Any] = {
+        "agent": "analytics",
+        "dataset_id": req.dataset_id,
+        "query": req.query,
+        "plan": plan,
+    }
+    if not req.run:
+        return response
+    try:
+        result = analytics_agent.run(record.rows, plan)
+    except AnalyticsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    response.update(result)
+    return response

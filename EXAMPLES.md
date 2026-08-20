@@ -59,7 +59,75 @@ The create response includes the inferred schema:
 
 ---
 
-## 1. Profile the data (`describe`)
+## 1. Just ask in plain language (`/agents/analytics/ask`)
+
+The friendliest surface. Write the request the way you'd say it, and the service
+translates it into a plan and runs it — no JSON steps to hand-write.
+
+```bash
+curl -s -X POST localhost:8000/agents/analytics/ask \
+  -H 'content-type: application/json' \
+  -d "{\"dataset_id\": \"$DATASET_ID\",
+       \"query\": \"filter to south then sum revenue per product\"}"
+```
+
+The response echoes the **translated plan** so you can see exactly what it did,
+alongside the result:
+
+```json
+{
+  "query": "filter to south then sum revenue per product",
+  "plan": [
+    {"tool": "filter",    "params": {"column": "region", "op": "eq", "value": "south"}},
+    {"tool": "aggregate", "params": {"group_by": "product", "agg": "sum", "metric": "revenue"}}
+  ],
+  "result": [{"product": "gadget", "sum": 300}, {"product": "widget", "sum": 200}]
+}
+```
+
+Notice it resolved the bare word **"south"** to `region = "south"` on its own,
+using the dataset's actual values.
+
+### Phrasings the local translator understands
+
+| You write… | It becomes |
+|------------|-----------|
+| `filter to south then sum revenue per product` | filter → aggregate(sum) |
+| `only north` / `region is south` | filter (eq) |
+| `where revenue > 100` / `revenue greater than 100` / `units under 8` | filter (gt/gt/lt) |
+| `revenue at least 250` | filter (gte) |
+| `average revenue by region` / `total revenue per product` | aggregate (mean/sum) |
+| `count by region` | aggregate (count) |
+| `top 3 by revenue` / `bottom 2 by units` | top_n (desc / asc) |
+| `describe revenue` / `summary` | describe |
+| `show schema` | schema |
+| `correlation between revenue and units` | correlation |
+
+Chain steps with **`then`**, `;`, or `,`. Plain `and` is left alone so
+`revenue and units` stays a single correlation clause.
+
+### See the plan without running it (dry run)
+
+Pass `"run": false` to translate only — handy for learning the mapping or
+building a plan you'll tweak by hand:
+
+```bash
+curl -s -X POST localhost:8000/agents/analytics/ask \
+  -H 'content-type: application/json' \
+  -d "{\"dataset_id\": \"$DATASET_ID\",
+       \"query\": \"average revenue by region\", \"run\": false}"
+# -> {"plan": [{"tool": "aggregate", "params": {"group_by": "region", "agg": "mean", "metric": "revenue"}}]}
+```
+
+If a phrase can't be understood you get a `422` with a hint on accepted forms.
+
+---
+
+The sections below show the **explicit plan JSON** the translator produces — use
+these when you want full control, or as the target format for a custom/LLM
+translator.
+
+## 2. Profile the data (`describe`)
 
 > *"What do my columns look like — ranges, averages, most common values?"*
 
@@ -75,7 +143,7 @@ categorical columns get `unique`/`top`/`top_count`.
 
 ---
 
-## 2. Revenue by region (`aggregate`)
+## 3. Revenue by region (`aggregate`)
 
 > *"Total revenue per region, biggest first."*
 
@@ -95,7 +163,7 @@ Swap `"agg"` for `mean`, `median`, `min`, `max`, or `count` (count ignores the m
 
 ---
 
-## 3. Best-selling rows (`top_n`)
+## 4. Best-selling rows (`top_n`)
 
 > *"Show me the 3 highest-revenue line items."*
 
@@ -111,7 +179,7 @@ the survivors — see example 5. Add `"ascending": true` for the *lowest* values
 
 ---
 
-## 4. Filter to a segment, then aggregate (multi-step plan)
+## 5. Filter to a segment, then aggregate (multi-step plan)
 
 > *"Within the south region only, what's total revenue per product?"*
 
@@ -146,7 +214,7 @@ a plan.
 
 ---
 
-## 5. High-value orders, described (`filter` → `describe`)
+## 6. High-value orders, described (`filter` → `describe`)
 
 > *"For orders over $100, what does revenue look like?"*
 
@@ -165,7 +233,7 @@ Filter operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `contains`
 
 ---
 
-## 6. Relationship between two metrics (`correlation`)
+## 7. Relationship between two metrics (`correlation`)
 
 > *"Do revenue and units move together?"*
 
@@ -181,7 +249,7 @@ varying numeric data to define one.
 
 ---
 
-## 7. Inspect and manage datasets
+## 8. Inspect and manage datasets
 
 ```bash
 # List every dataset with row counts and schemas
@@ -217,11 +285,24 @@ A `400` body names the offending step, e.g.:
 
 ---
 
-## Where an LLM fits
+## Swapping in an LLM translator
 
-Each plan above is just JSON: an ordered list of `{tool, params}` steps. A
-natural-language question like *"total revenue per product in the south"* maps
-directly onto the example-4 plan. The roadmap's **LLM planner** would generate
-that JSON from the question, while this same executor runs it — so the
-deterministic examples here double as the planner's target format and its test
-fixtures.
+Plain-language queries (example 1) are handled today by a **local, deterministic
+translator** — `RuleBasedTranslator` in [translator.py](src/agents/translator.py).
+It needs no API key and resolves bare terms against the dataset's real values.
+
+Every plan in this doc is just JSON — an ordered list of `{tool, params}` steps —
+so an LLM translator is a drop-in alternative, not a rewrite. It implements the
+same `Translator` protocol:
+
+```python
+class Translator(Protocol):
+    def translate(self, query: str, dataset: Dataset) -> list[dict]: ...
+```
+
+An LLM-backed implementation would prompt a model to emit that same step list
+(the rule-based output doubles as few-shot examples and as regression fixtures),
+then hand it to the unchanged `AnalyticsAgent` executor. Pass it explicitly via
+`translate(query, dataset, translator=MyLLMTranslator())`, or set it as the
+app's `default_translator`. The deterministic path stays as an offline fallback
+and keeps the test suite fast and API-key-free.
