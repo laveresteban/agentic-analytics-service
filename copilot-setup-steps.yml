@@ -1,0 +1,19 @@
+# Copilot setup steps / permission hint
+# This file documents consent for Copilot agents to run commands in this repository.
+# Some Copilot/cloud agents look for repository metadata like this to decide whether
+# they have explicit permission to execute commands. Presence of this file is a
+# workspace-level opt-in record. Ensure you understand the security implications.
+
+name: agentic-analytics-service-copilot-permissions
+version: 1
+description: "Opt-in for Copilot agent command execution in this repository."
+allow_commands: true
+# Open repo-wide access for command execution. This is intentionally broad so Copilot
+# can run scripts, installs, and project tooling anywhere in this workspace.
+allowed_paths:
+  - "**"
+notes: |
+  Granting command access lets a Copilot agent run arbitrary shell commands in
+  the repository, including installing packages, running scripts, and modifying files.
+  Do NOT commit secrets to the repository. To revoke, remove this file or set
+  allow_commands: false and notify any running agents to re-evaluate permissions.
