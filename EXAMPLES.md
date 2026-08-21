@@ -44,6 +44,16 @@ DATASET_ID=$(curl -s -X POST localhost:8000/datasets \
 echo "dataset: $DATASET_ID"
 ```
 
+### …or ingest a CSV instead
+
+```bash
+curl -s -X POST "localhost:8000/datasets/csv?name=sales" \
+  -H 'content-type: text/plain' --data-binary @examples/sales.csv
+```
+
+Cell types are inferred (numbers, booleans, blanks → null). Prefer the terminal?
+Skip the server entirely: `python -m src.cli ask examples/sales.csv "..."`.
+
 The create response includes the inferred schema:
 
 ```json

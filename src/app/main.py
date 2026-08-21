@@ -12,13 +12,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from src.agents.analytics_agent import AnalyticsAgent
 from src.agents.example_agent import ExampleAgent
 from src.agents.translator import TranslationError, translate
 from src.analytics.engine import AnalyticsError
+from src.analytics.ingest import IngestError, parse_csv
 from src.analytics.store import DatasetNotFound, store
 
 app = FastAPI(
@@ -71,6 +72,19 @@ async def health() -> dict[str, str]:
 async def create_dataset(req: CreateDatasetRequest) -> dict[str, Any]:
     record = store.create(req.name, req.rows)
     return record.summary()
+
+
+@app.post("/datasets/csv", status_code=201)
+async def create_dataset_csv(
+    name: str,
+    csv_text: str = Body(..., media_type="text/plain", description="Raw CSV with a header row."),
+) -> dict[str, Any]:
+    """Ingest a dataset from raw CSV (numbers/booleans inferred per cell)."""
+    try:
+        rows = parse_csv(csv_text)
+    except IngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return store.create(name, rows).summary()
 
 
 @app.get("/datasets")

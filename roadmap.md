@@ -8,11 +8,13 @@
 - [x] Plain-language query translator (local/deterministic) + `/ask` endpoint
 - [x] Dataset + analyze REST API
 - [x] Test suite (engine, store, agent, API)
+- [x] CSV/JSON ingestion with per-cell type inference
+- [x] Offline CLI (`python -m src.cli`)
 - [x] Docker HEALTHCHECK + GitHub Actions CI (matrix tests + container smoke test)
 
 ## Next
 1. **Persistence** — back the dataset store with SQLite/Postgres; add migrations.
-2. **Ingestion** — CSV/Parquet upload endpoints and typed parsing.
+2. **More formats** — Parquet ingestion and file-upload (multipart) endpoints.
 3. **LLM translator** — an LLM-backed implementation of the `Translator`
    protocol for phrasings the rule-based grammar misses (keep the deterministic
    translator as an offline fallback and for tests).

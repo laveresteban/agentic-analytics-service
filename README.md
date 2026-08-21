@@ -11,8 +11,11 @@ the agent — without changing the HTTP layer.
 
 ## Features
 
-- **Dataset API** — create, list, inspect, and delete named datasets held in an
-  in-memory store, with automatic schema inference.
+- **Dataset API** — create (from JSON rows or raw CSV), list, inspect, and
+  delete named datasets held in an in-memory store, with automatic schema and
+  per-cell type inference.
+- **Offline CLI** — ask plain-language questions against a CSV/JSON file with no
+  server running (`python -m src.cli ask …`).
 - **Analytics engine** — `schema`, `describe`, `filter`, `aggregate`, `top_n`,
   and `correlation`, all pure Python.
 - **Plain-language queries** — ask *"filter to south then sum revenue per
@@ -35,6 +38,18 @@ uvicorn src.app.main:app --reload --port 8000
 ```
 
 Open http://localhost:8000/docs for the interactive API.
+
+### No server? Use the CLI
+
+Ask plain-language questions directly against a `.csv`/`.json` file, offline:
+
+```bash
+python -m src.cli ask examples/sales.csv "filter to south then sum revenue per product"
+python -m src.cli schema examples/sales.csv
+python -m src.cli describe examples/sales.csv revenue
+```
+
+Add `--plan-only` to `ask` to see the translated plan without running it.
 
 ## Example: ask a plain-language question
 
@@ -96,8 +111,12 @@ More worked queries and use cases: [EXAMPLES.md](EXAMPLES.md).
 - `src/analytics/engine.py` — pure-Python analytics operations
 - `src/analytics/store.py` — in-memory dataset store
 - `src/agents/analytics_agent.py` — tool-using agent + plan executor
+- `src/agents/translator.py` — plain-language → plan translator
 - `src/agents/base.py` — tool registry
-- `tests/` — engine, store, agent, and API tests
+- `src/analytics/ingest.py` — CSV/JSON loading + type inference
+- `src/cli.py` — offline command-line interface
+- `examples/sales.csv` — sample dataset
+- `tests/` — engine, store, agent, translator, ingest, CLI, and API tests
 
 ## Run with Docker
 
