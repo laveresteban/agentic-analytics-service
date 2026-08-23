@@ -17,7 +17,8 @@ import sys
 from typing import Any
 
 from src.agents.analytics_agent import AnalyticsAgent
-from src.agents.translator import TranslationError, translate
+from src.agents.translator import RuleBasedTranslator, TranslationError
+from src.analytics import receipts
 from src.analytics.engine import AnalyticsError, describe, schema
 from src.analytics.ingest import IngestError, load_file
 
@@ -28,12 +29,20 @@ def _emit(obj: Any) -> None:
 
 def _cmd_ask(args: argparse.Namespace) -> int:
     rows = load_file(args.file)
-    plan = translate(args.query, rows)
+    plan, assumptions = RuleBasedTranslator().translate_with_assumptions(args.query, rows)
     if args.plan_only:
-        _emit({"query": args.query, "plan": plan})
+        _emit({"query": args.query, "plan": plan, "assumptions": assumptions})
         return 0
     result = AnalyticsAgent().run(rows, plan)
-    _emit({"query": args.query, "plan": plan, "result": result["result"], "trace": result["trace"]})
+    receipt = receipts.make_receipt(args.file, rows, plan, result["result"])
+    _emit({
+        "query": args.query,
+        "plan": plan,
+        "assumptions": assumptions,
+        "result": result["result"],
+        "trace": result["trace"],
+        "receipt": receipt,
+    })
     return 0
 
 
