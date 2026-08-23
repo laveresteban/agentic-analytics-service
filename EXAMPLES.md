@@ -316,3 +316,76 @@ then hand it to the unchanged `AnalyticsAgent` executor. Pass it explicitly via
 `translate(query, dataset, translator=MyLLMTranslator())`, or set it as the
 app's `default_translator`. The deterministic path stays as an offline fallback
 and keeps the test suite fast and API-key-free.
+
+---
+
+## New in 0.3: joins, time-series, charts, receipts, rigor & a semantic layer
+
+### Joins across datasets
+
+```bash
+curl -s -X POST localhost:8000/agents/analytics/analyze -H 'content-type: application/json' -d '{
+  "dataset_id": "<sales_id>",
+  "plan": [
+    {"tool": "join", "params": {"right_dataset_id": "<leads_id>", "on": "region", "how": "left"}},
+    {"tool": "aggregate", "params": {"group_by": "lead", "metric": "revenue", "agg": "sum"}}
+  ]
+}'
+```
+
+`join` is a transform: pass either a `right_dataset_id` (resolved from the store)
+or inline `right` rows. Overlapping non-key columns from the right are suffixed.
+
+### Time-series (plain language)
+
+| Ask | Plan step |
+|-----|-----------|
+| `monthly revenue` | `resample` (`freq: month`, `agg: sum`) |
+| `weekly order count` | `resample` (`freq: week`, `agg: count`) |
+| `3-month rolling average of revenue` | `rolling` (`window: 3`, `agg: mean`) |
+| `revenue month over month` | `period_over_period` (adds `delta`, `pct_change`) |
+
+### Charts
+
+Append `… as a bar chart` (or `line`/`area`/`point`) and the run's `result`
+becomes a Vega-Lite spec:
+
+```bash
+curl -s -X POST localhost:8000/agents/analytics/ask -d '{
+  "dataset_id": "<id>", "query": "sum revenue per product then as a bar chart"}'
+```
+
+### Reproducible receipts
+
+Every run returns a `receipt` (input/plan/result hashes + engine version). Prove
+a number later:
+
+```bash
+# Re-run the same plan and confirm nothing drifted.
+curl -s -X POST localhost:8000/receipts/reproduce -d '{
+  "dataset_id": "<id>", "plan": [...], "receipt": {...}}'   # -> {"reproduced": true, "checks": {...}}
+```
+
+Set `AAS_SIGNING_SECRET` to HMAC-sign receipts; verify with `POST /receipts/verify`.
+
+### Automatic rigor findings
+
+Terminal steps attach `findings` to their trace entry when a number is fragile —
+`small_sample`, `outliers`, `concentration`, `multiple_comparisons`, and
+`simpsons_paradox` (a mean ranking that reverses once you control for a
+confounder). Nothing to enable; it's on by default.
+
+### Semantic layer
+
+```bash
+# Pin "active_revenue" = sum(revenue) excluding refunds — once.
+curl -s -X POST localhost:8000/semantic/metrics -d '{
+  "name": "active_revenue", "column": "revenue", "agg": "sum",
+  "filters": [{"tool": "filter", "params": {"column": "status", "op": "ne", "value": "refunded"}}]}'
+
+# Now every query understands it, and echoes which definition/version it used.
+curl -s -X POST localhost:8000/agents/analytics/ask -d '{
+  "dataset_id": "<id>", "query": "active_revenue by region"}'
+```
+
+Definitions are versioned; `GET /semantic/history` shows every change.
