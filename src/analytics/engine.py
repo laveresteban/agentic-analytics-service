@@ -11,7 +11,12 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter, defaultdict
+from datetime import date, datetime
 from typing import Any, Iterable
+
+# Bump on any change to analytics semantics — receipts pin this so a result can
+# be tied to the exact engine that produced it.
+__version__ = "0.3.0"
 
 Row = dict[str, Any]
 Dataset = list[Row]
@@ -192,3 +197,200 @@ def correlation(dataset: Dataset, col_a: str, col_b: str) -> float | None:
     except statistics.StatisticsError:
         return None
     return None if math.isnan(corr) else corr
+
+
+# --------------------------------------------------------------------------- #
+# Joins across datasets
+# --------------------------------------------------------------------------- #
+def join(
+    left: Dataset,
+    right: Dataset,
+    on: str,
+    how: str = "inner",
+    right_on: str | None = None,
+    suffix: str = "_right",
+) -> Dataset:
+    """Join two datasets on a key column.
+
+    ``how`` is ``inner`` (only matching keys) or ``left`` (every left row, with
+    right columns filled where a match exists). ``right_on`` lets the right key
+    have a different name. Overlapping non-key columns from the right side are
+    renamed with ``suffix`` so no data is silently dropped.
+    """
+    if how not in ("inner", "left"):
+        raise AnalyticsError(f"unsupported join type: {how!r} (use 'inner' or 'left')")
+    r_key = right_on or on
+
+    # Index the right side by join key (first match wins per key group; all
+    # matches are emitted so a one-to-many join fans out as expected).
+    index: dict[Any, list[Row]] = defaultdict(list)
+    for row in right:
+        if r_key in row and row[r_key] is not None:
+            index[row[r_key]].append(row)
+
+    left_cols = set(columns(left))
+
+    def _merge(l_row: Row, r_row: Row | None) -> Row:
+        merged = dict(l_row)
+        if r_row is None:
+            return merged
+        for key, val in r_row.items():
+            if key == r_key:
+                continue
+            merged[key + suffix if key in left_cols else key] = val
+        return merged
+
+    out: Dataset = []
+    for l_row in left:
+        matches = index.get(l_row.get(on), [])
+        if matches:
+            out.extend(_merge(l_row, r_row) for r_row in matches)
+        elif how == "left":
+            out.append(_merge(l_row, None))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Time-series primitives
+# --------------------------------------------------------------------------- #
+_PERIOD_FREQS = ("day", "week", "month", "quarter", "year")
+
+
+def _as_datetime(value: Any) -> datetime | None:
+    """Best-effort parse of a cell into a ``datetime`` (dates become midnight)."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if isinstance(value, str):
+        text = value.strip().replace("Z", "+00:00")
+        try:
+            return datetime.fromisoformat(text)
+        except ValueError:
+            for fmt in ("%Y/%m/%d", "%m/%d/%Y", "%d-%m-%Y"):
+                try:
+                    return datetime.strptime(value.strip(), fmt)
+                except ValueError:
+                    continue
+    return None
+
+
+def _period_key(dt: datetime, freq: str) -> str:
+    """Canonical, sortable label for the period ``dt`` falls in."""
+    if freq == "day":
+        return dt.strftime("%Y-%m-%d")
+    if freq == "week":
+        iso = dt.isocalendar()
+        return f"{iso[0]}-W{iso[1]:02d}"
+    if freq == "month":
+        return dt.strftime("%Y-%m")
+    if freq == "quarter":
+        return f"{dt.year}-Q{(dt.month - 1) // 3 + 1}"
+    if freq == "year":
+        return dt.strftime("%Y")
+    raise AnalyticsError(f"unsupported freq: {freq!r} (use one of {list(_PERIOD_FREQS)})")
+
+
+def _reduce(vals: list[float], agg: str) -> Any:
+    if not vals:
+        return None
+    if agg == "sum":
+        return sum(vals)
+    if agg == "mean":
+        return statistics.fmean(vals)
+    if agg == "median":
+        return statistics.median(vals)
+    if agg == "min":
+        return min(vals)
+    if agg == "max":
+        return max(vals)
+    if agg == "count":
+        return len(vals)
+    raise AnalyticsError(f"unsupported agg: {agg!r} (use one of {list(_AGGS)})")
+
+
+def resample(
+    dataset: Dataset,
+    date_column: str,
+    freq: str = "month",
+    metric: str | None = None,
+    agg: str = "sum",
+) -> list[dict]:
+    """Bucket rows into calendar periods and reduce a metric per period.
+
+    Returns one row per period, sorted chronologically, with keys
+    ``period`` and ``<agg>``. ``count`` ignores ``metric``.
+    """
+    if freq not in _PERIOD_FREQS:
+        raise AnalyticsError(f"unsupported freq: {freq!r} (use one of {list(_PERIOD_FREQS)})")
+    if agg != "count" and not metric:
+        raise AnalyticsError(f"agg {agg!r} requires a metric column")
+
+    buckets: dict[str, list[float]] = defaultdict(list)
+    for row in dataset:
+        dt = _as_datetime(row.get(date_column))
+        if dt is None:
+            continue
+        key = _period_key(dt, freq)
+        if agg == "count":
+            buckets[key].append(1)
+        elif _is_number(row.get(metric)):
+            buckets[key].append(row[metric])
+        else:
+            buckets.setdefault(key, [])
+
+    return [{"period": k, agg: _reduce(v, agg)} for k, v in sorted(buckets.items())]
+
+
+def rolling(
+    dataset: Dataset,
+    date_column: str,
+    metric: str,
+    window: int = 3,
+    agg: str = "mean",
+) -> list[dict]:
+    """Trailing rolling-window reduction of ``metric`` ordered by ``date_column``.
+
+    Rows are sorted chronologically; each output row carries the original
+    ``date`` and metric plus ``rolling_<agg>`` over the trailing ``window`` rows
+    (``None`` until the window fills).
+    """
+    if window < 1:
+        raise AnalyticsError("window must be >= 1")
+    dated = [
+        (dt, row[metric])
+        for row in dataset
+        if (dt := _as_datetime(row.get(date_column))) is not None and _is_number(row.get(metric))
+    ]
+    dated.sort(key=lambda p: p[0])
+    out: list[dict] = []
+    for i, (dt, val) in enumerate(dated):
+        if i + 1 >= window:
+            win = [v for _, v in dated[i + 1 - window : i + 1]]
+            rolled = _reduce(win, agg)
+        else:
+            rolled = None
+        out.append({"date": dt.isoformat(), metric: val, f"rolling_{agg}": rolled})
+    return out
+
+
+def period_over_period(
+    dataset: Dataset,
+    date_column: str,
+    metric: str | None = None,
+    freq: str = "month",
+    agg: str = "sum",
+) -> list[dict]:
+    """Resample to periods, then add the delta and percent change vs the prior period."""
+    series = resample(dataset, date_column, freq, metric, agg)
+    out: list[dict] = []
+    prev: Any = None
+    for point in series:
+        value = point[agg]
+        delta = pct = None
+        if _is_number(value) and _is_number(prev):
+            delta = value - prev
+            pct = (delta / prev * 100.0) if prev != 0 else None
+        out.append({**point, "delta": delta, "pct_change": pct})
+        prev = value
+    return out
