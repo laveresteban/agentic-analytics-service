@@ -1,5 +1,10 @@
 # Working agreements
 
+## GitHub
+
+- GitHub account / repo owner: **laveresteban** — remotes live under
+  `github.com/laveresteban/…`.
+
 ## Commits & PRs
 
 Commit work in **small, self-contained chunks that are manageable to review**.
