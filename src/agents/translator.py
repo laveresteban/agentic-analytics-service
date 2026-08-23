@@ -14,9 +14,12 @@ executes::
 
 This is a **deterministic, offline** translator: no API key, no network. It
 resolves bare terms (``south``) to ``column = value`` using the dataset's own
-schema and categorical values. It is intentionally a small keyword grammar, not
-a full NLP model — but it implements the :class:`Translator` protocol, so an
-LLM-backed translator can be swapped in without touching the agent or API.
+schema and categorical values, understands time-series phrasing ("monthly
+revenue", "3-month rolling average", "month over month"), can emit charts ("as a
+bar chart"), and expands **semantic-layer** definitions (a pinned metric like
+"active_revenue"). It also *surfaces its assumptions* so a caller can see and
+contest them. It implements the :class:`Translator` protocol, so an LLM-backed
+translator can be swapped in without touching the agent or API.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import re
 from typing import Any, Protocol, runtime_checkable
 
 from src.analytics.engine import Dataset, schema as infer_schema
+from src.analytics.semantic import SemanticLayer, SemanticError, semantic_layer
 
 Step = dict[str, Any]
 Plan = list[Step]
@@ -91,6 +95,18 @@ _FILTER_LEAD = re.compile(
     re.IGNORECASE,
 )
 
+# Calendar-period words -> engine freq. Adjective forms map too ("monthly").
+_FREQ_WORDS = {
+    "day": "day", "daily": "day",
+    "week": "week", "weekly": "week",
+    "month": "month", "monthly": "month",
+    "quarter": "quarter", "quarterly": "quarter",
+    "year": "year", "yearly": "year", "annual": "year", "annually": "year",
+}
+
+# Chart mark keywords -> Vega-Lite mark.
+_MARK_WORDS = {"bar": "bar", "line": "line", "area": "area", "point": "point", "scatter": "point"}
+
 
 def _cast(value: str) -> Any:
     """Best-effort scalar cast: int -> float -> stripped string."""
@@ -132,21 +148,76 @@ def _find_column(text: str, types: dict[str, str]) -> str | None:
     return best[1] if best else None
 
 
+def _first_column_of(types: dict[str, str], kind: str) -> str | None:
+    return next((c for c, k in types.items() if k == kind), None)
+
+
 class RuleBasedTranslator:
     """Keyword-grammar translator. Implements :class:`Translator`."""
 
+    def __init__(self, semantic: SemanticLayer | None = None) -> None:
+        # Defaults to the shared module-level layer so pinned definitions apply.
+        self.semantic = semantic if semantic is not None else semantic_layer
+
     def translate(self, query: str, dataset: Dataset) -> Plan:
+        return self.translate_with_assumptions(query, dataset)[0]
+
+    def translate_with_assumptions(self, query: str, dataset: Dataset) -> tuple[Plan, list[str]]:
+        """Like :meth:`translate`, but also return the assumptions it made.
+
+        Assumptions are human-readable notes ("defaulted agg to 'sum'",
+        "resolved 'south' to region == south", "expanded metric 'active_revenue'")
+        so the caller can see and contest what the translator inferred.
+        """
         if not query or not query.strip():
             raise TranslationError("empty query")
         types = infer_schema(dataset)
         index = _categorical_index(dataset, types)
+        assumptions: list[str] = []
 
-        plan: Plan = []
+        # Semantic-layer metric/dimension expansion happens before clause parsing.
+        query, prefix_steps = self._expand_semantics(query, assumptions)
+
+        plan: Plan = list(prefix_steps)
         for clause in self._split(query):
-            plan.append(self._parse_clause(clause, types, index))
+            step = self._parse_clause(clause, types, index, assumptions)
+            if step is not None:
+                plan.append(step)
         if not plan:
             raise TranslationError(f"could not parse any step from: {query!r}")
-        return plan
+        return plan, assumptions
+
+    # -- semantic expansion ------------------------------------------------- #
+    def _expand_semantics(self, query: str, assumptions: list[str]) -> tuple[str, Plan]:
+        """Replace defined dimension/metric names with their underlying columns.
+
+        Dimensions become pre-filter steps; metrics substitute their base column
+        into the query (so downstream aggregate/describe parsing picks it up) and
+        record the default aggregation. Records each expansion as an assumption.
+        """
+        prefix: Plan = []
+        low = query.lower()
+        for name in self.semantic.dimension_names():
+            if re.search(rf"\b{re.escape(name)}\b", low):
+                dim = self.semantic.get_dimension(name)
+                prefix.append(dim.step())
+                query = re.sub(rf"\b{re.escape(name)}\b", "", query, flags=re.IGNORECASE)
+                assumptions.append(
+                    f"expanded dimension {name!r} (v{dim.version}) to "
+                    f"{dim.column} {dim.op} {dim.value!r}"
+                )
+        low = query.lower()
+        for name in self.semantic.metric_names():
+            if re.search(rf"\b{re.escape(name)}\b", low):
+                met = self.semantic.get_metric(name)
+                prefix.extend(dict(f) for f in met.filters)
+                # Substitute the metric name with its base column for parsing.
+                query = re.sub(rf"\b{re.escape(name)}\b", met.column, query, flags=re.IGNORECASE)
+                assumptions.append(
+                    f"expanded metric {name!r} (v{met.version}) to column "
+                    f"{met.column!r} (default agg {met.agg!r}), applying {len(met.filters)} filter(s)"
+                )
+        return query, prefix
 
     # -- clause splitting --------------------------------------------------- #
     @staticmethod
@@ -157,11 +228,18 @@ class RuleBasedTranslator:
         return [p.strip() for p in parts if p.strip()]
 
     # -- clause dispatch ---------------------------------------------------- #
-    def _parse_clause(self, clause: str, types: dict[str, str], index: dict[str, str]) -> Step:
+    def _parse_clause(
+        self, clause: str, types: dict[str, str], index: dict[str, str], assumptions: list[str]
+    ) -> Step | None:
         low = clause.lower().strip()
 
         if re.fullmatch(r"(show\s+)?(schema|columns|types|dtypes)", low):
             return {"tool": "schema"}
+
+        # Chart-only clause ("as a bar chart", "plot it") charts the prior result.
+        chart = self._try_parse_chart(clause, low, types, assumptions)
+        if chart is not None:
+            return chart
 
         if re.match(r"^(describe|summar(y|ize)|profile|stats|statistics)\b", low):
             cols = [c for c in types if re.search(rf"\b{re.escape(c.lower())}\b", low)]
@@ -171,14 +249,19 @@ class RuleBasedTranslator:
         if "correlat" in low or "relationship between" in low:
             return self._parse_correlation(clause, types)
 
+        # Time-series: month-over-month, rolling/moving average, per-period.
+        ts = self._try_parse_timeseries(clause, low, types, assumptions)
+        if ts is not None:
+            return ts
+
         if re.match(r"^(top|bottom|highest|lowest|largest|smallest)\b", low):
             return self._parse_top_n(clause, low, types)
 
-        agg_step = self._try_parse_aggregate(clause, low, types)
+        agg_step = self._try_parse_aggregate(clause, low, types, assumptions)
         if agg_step is not None:
             return agg_step
 
-        return self._parse_filter(clause, types, index)
+        return self._parse_filter(clause, types, index, assumptions)
 
     # -- correlation -------------------------------------------------------- #
     def _parse_correlation(self, clause: str, types: dict[str, str]) -> Step:
@@ -191,6 +274,79 @@ class RuleBasedTranslator:
                 f"correlation needs two known columns; found {ordered or 'none'} in {clause!r}"
             )
         return {"tool": "correlation", "params": {"col_a": ordered[0], "col_b": ordered[1]}}
+
+    # -- charts ------------------------------------------------------------- #
+    def _try_parse_chart(
+        self, clause: str, low: str, types: dict[str, str], assumptions: list[str]
+    ) -> Step | None:
+        if not re.search(r"\b(chart|plot|graph|visuali[sz]e)\b", low):
+            return None
+        mark = next((_MARK_WORDS[w] for w in _MARK_WORDS if re.search(rf"\b{w}\b", low)), "bar")
+        # If this clause is *only* about charting (no metric to compute), chart
+        # the previous step's result using its first two fields.
+        cols = [c for c in types if re.search(rf"\b{re.escape(c.lower())}\b", low)]
+        if len(cols) >= 2:
+            params = {"x": cols[0], "y": cols[1], "mark": mark, "from": "result"}
+        else:
+            # Chart the prior aggregate result: x = group label, y = value.
+            params = {"x": "__auto__", "y": "__auto__", "mark": mark, "from": "result", "auto": True}
+        assumptions.append(f"charting the prior result as a {mark} chart")
+        return {"tool": "chart", "params": params}
+
+    # -- time series -------------------------------------------------------- #
+    def _try_parse_timeseries(
+        self, clause: str, low: str, types: dict[str, str], assumptions: list[str]
+    ) -> Step | None:
+        date_col = _first_column_of(types, "date") or self._guess_date_column(types)
+        freq_word = next((w for w in _FREQ_WORDS if re.search(rf"\b{w}\b", low)), None)
+        is_pop = bool(re.search(r"\b(month|period|year|quarter|week)[ -]over[ -](month|period|year|quarter|week)\b", low)
+                      or "period over period" in low)
+        is_rolling = bool(re.search(r"\b(rolling|moving|trailing)\b", low))
+
+        if not (is_pop or is_rolling or freq_word):
+            return None
+        if date_col is None:
+            return None  # fall through to other parsers when there's no time axis
+
+        metric = next(
+            (c for c in types if types[c] == "numeric" and re.search(rf"\b{re.escape(c)}\b", low)),
+            None,
+        )
+        agg_word = next((w for w in _AGG_WORDS if re.search(rf"\b{w}\b", low)), None)
+        agg = _AGG_WORDS.get(agg_word, "mean" if is_rolling else "sum")
+        freq = _FREQ_WORDS.get(freq_word, "month")
+
+        if is_rolling:
+            if metric is None:
+                raise TranslationError(f"rolling window needs a numeric metric, in {clause!r}")
+            num = re.search(r"\b(\d+)\b", low)
+            window = int(num.group(1)) if num else 3
+            assumptions.append(f"rolling {agg} over a {window}-row window on {metric!r} by {date_col!r}")
+            return {"tool": "rolling", "params": {"date_column": date_col, "metric": metric,
+                                                  "window": window, "agg": agg}}
+        if is_pop:
+            assumptions.append(f"period-over-period {agg} of {metric or 'rows'} by {freq} on {date_col!r}")
+            params = {"date_column": date_col, "freq": freq, "agg": agg}
+            if metric:
+                params["metric"] = metric
+            return {"tool": "period_over_period", "params": params}
+
+        # Plain per-period resample.
+        if metric is None and agg != "count":
+            agg = "count"
+        assumptions.append(f"resampling {metric or 'rows'} to {freq} buckets with {agg} on {date_col!r}")
+        params = {"date_column": date_col, "freq": freq, "agg": agg}
+        if metric:
+            params["metric"] = metric
+        return {"tool": "resample", "params": params}
+
+    @staticmethod
+    def _guess_date_column(types: dict[str, str]) -> str | None:
+        """Heuristic: a column named like a date, treated as the time axis."""
+        for col in types:
+            if re.search(r"\b(date|day|month|time|timestamp|period)\b", col.lower()):
+                return col
+        return None
 
     # -- top_n -------------------------------------------------------------- #
     def _parse_top_n(self, clause: str, low: str, types: dict[str, str]) -> Step:
@@ -207,7 +363,9 @@ class RuleBasedTranslator:
         return {"tool": "top_n", "params": {"column": column, "n": n, "ascending": ascending}}
 
     # -- aggregate ---------------------------------------------------------- #
-    def _try_parse_aggregate(self, clause: str, low: str, types: dict[str, str]) -> Step | None:
+    def _try_parse_aggregate(
+        self, clause: str, low: str, types: dict[str, str], assumptions: list[str]
+    ) -> Step | None:
         group_match = re.search(r"\b(?:per|by|grouped by|for each)\b\s+(.*)$", low)
         agg_word = next((w for w in _AGG_WORDS if re.search(rf"\b{w}\b", low)), None)
         if group_match is None and agg_word is None:
@@ -230,6 +388,7 @@ class RuleBasedTranslator:
         )
         if agg is None:
             agg = "sum" if metric else "count"
+            assumptions.append(f"defaulted aggregation to {agg!r}")
         if agg != "count" and metric is None:
             raise TranslationError(
                 f"'{agg}' needs a numeric column to aggregate, in {clause!r}"
@@ -240,7 +399,9 @@ class RuleBasedTranslator:
         return {"tool": "aggregate", "params": params}
 
     # -- filter ------------------------------------------------------------- #
-    def _parse_filter(self, clause: str, types: dict[str, str], index: dict[str, str]) -> Step:
+    def _parse_filter(
+        self, clause: str, types: dict[str, str], index: dict[str, str], assumptions: list[str]
+    ) -> Step:
         body = clause.strip()
         while True:
             stripped = _FILTER_LEAD.sub("", body).strip()
@@ -267,6 +428,7 @@ class RuleBasedTranslator:
         # value and infer its column from the dataset (e.g. "south").
         key = body.lower().strip()
         if key in index:
+            assumptions.append(f"resolved {body.strip()!r} to {index[key]} == {body.strip()!r}")
             return {"tool": "filter", "params": {"column": index[key], "op": "eq", "value": body.strip()}}
 
         raise TranslationError(
